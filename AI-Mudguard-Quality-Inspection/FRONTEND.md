@@ -24,9 +24,9 @@ npm run build
 npm run preview    # preview the production bundle locally
 ```
 
-The UI works **fully offline** — all images are deterministic procedural SVGs
-and all state is seeded from `src/data/mockParts.js`.  No backend is required
-to explore every feature.
+The UI can show seeded sample records without the backend. Those records are
+simulated and are labeled as such in the console. Live inspections require a
+ready backend and a promoted factory checkpoint.
 
 ---
 
@@ -62,8 +62,9 @@ VITE_API_BASE_URL=http://localhost:8000/api/v1
 
 Then restart the dev server (`npm run dev`).
 
-> **Note:** When the backend is unreachable the frontend silently falls back to
-> deterministic mock data — no user-visible error, no blank screen.
+> **Note:** When the backend is unavailable, live inspections fail visibly and
+> the console remains in an unready state. Sandbox simulation must be enabled
+> explicitly; simulated results are never presented as factory predictions.
 
 ---
 

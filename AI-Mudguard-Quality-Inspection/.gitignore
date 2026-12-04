@@ -14,4 +14,15 @@ models/*.pth
 models/*.ckpt
 .git/
 notebooks/
-tests/
+.env
+**/.env
+node_modules/
+dist/
+build/
+*.log
+*.pt
+*.pth
+*.ckpt
+.ruff_cache/
+.mypy_cache/
+.coverage*
