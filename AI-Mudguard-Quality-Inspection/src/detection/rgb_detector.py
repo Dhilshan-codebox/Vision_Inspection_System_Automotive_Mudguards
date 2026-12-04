@@ -2,7 +2,7 @@ import time
 from typing import Optional, Dict, Any, List
 import numpy as np
 
-from src.data.contracts import Prediction, ModelMetadata
+from src.data.contracts import Prediction, ModelMetadata, CANONICAL_CLASSES
 from src.detection.detector_protocol import (
     DetectorProtocol,
     DetectionOutput,
@@ -10,15 +10,10 @@ from src.detection.detector_protocol import (
 )
 from src.detection.backbone import SharedBackbone, BackboneOutput
 from src.preprocessing.quality_gate import to_grayscale
+from src.detection.defect_localizer import localize_surface_defects
 
 
-DEFAULT_CLASSES: List[str] = [
-    "Scratch",
-    "Dent",
-    "Paint Defect",
-    "Paint Misalignment",
-    "Good",
-]
+DEFAULT_CLASSES: List[str] = list(CANONICAL_CLASSES)
 
 
 class RGBBaselineDetector:
@@ -89,78 +84,27 @@ class RGBBaselineDetector:
                 latency_ms=elapsed_ms,
             )
 
-        # Realistic feature-based image analysis
-        img_gray = to_grayscale(image)
-        h, w = img_gray.shape[:2]
+        loc = localize_surface_defects(image)
+        raw_scores = loc.scores
+        total = sum(raw_scores.values()) or 1.0
+        class_probs = {k: float(v / total) for k, v in raw_scores.items()}
+        top_label = loc.class_name
+        top_confidence = float(class_probs[top_label])
+        bbox = loc.bbox if top_label != "Good" and loc.bbox and loc.bbox[2] > loc.bbox[0] else None
 
-        # Extract multi-channel features
-        grad_x = np.abs(img_gray[:, 1:] - img_gray[:, :-1])
-        grad_y = np.abs(img_gray[1:, :] - img_gray[:-1, :])
-        mean_grad = float(np.mean(grad_x) + np.mean(grad_y))
-
-        # 1. Scratch feature: high narrow edge gradients
-        scratch_score = float(np.clip(mean_grad / 60.0, 0.02, 0.98))
-
-        # 2. Dent feature: smooth parabolic intensity gradient across surface
-        center_patch = img_gray[h // 4 : 3 * h // 4, w // 4 : 3 * w // 4]
-        dent_score = float(np.clip(np.std(center_patch) / 80.0, 0.02, 0.98))
-
-        # 3. Paint Defect feature: local color/brightness spots
-        spots_count = np.count_nonzero(np.abs(img_gray - np.mean(img_gray)) > 50.0)
-        paint_defect_score = float(np.clip(spots_count / max(img_gray.size * 0.02, 1), 0.02, 0.98))
-
-        # 4. Paint Misalignment feature: boundary edge variance
-        edge_pixels = np.concatenate([img_gray[0, :], img_gray[-1, :], img_gray[:, 0], img_gray[:, -1]])
-        misalignment_score = float(np.clip(np.std(edge_pixels) / 70.0, 0.02, 0.98))
-
-        # 5. Good score
-        max_defect = max(scratch_score, dent_score, paint_defect_score, misalignment_score)
-        good_score = float(np.clip(1.0 - max_defect, 0.02, 0.98))
-
-        raw_scores = {
-            "Scratch": scratch_score,
-            "Dent": dent_score,
-            "Paint Defect": paint_defect_score,
-            "Paint Misalignment": misalignment_score,
-            "Good": good_score,
-        }
-
-        # Softmax normalization over class probabilities
-        exp_scores = {k: np.exp(v * 2.0) for k, v in raw_scores.items()}
-        sum_exp = sum(exp_scores.values())
-        class_probs = {k: float(v / sum_exp) for k, v in exp_scores.items()}
-
-        # Top prediction
-        top_label = max(class_probs, key=class_probs.get)
-        top_confidence = class_probs[top_label]
-
-        # Bounding box localization for detected defect
         detections: List[DetectionItem] = []
-        if top_label != "Good" and top_confidence >= self.confidence_threshold:
-            high_mask = grad_x > np.percentile(grad_x, 90)
-            if np.count_nonzero(high_mask) > 0:
-                y_idx, x_idx = np.nonzero(high_mask)
-                bbox = [
-                    float(np.min(x_idx)),
-                    float(np.min(y_idx)),
-                    float(np.max(x_idx) + 1),
-                    float(np.max(y_idx) + 1),
-                ]
-            else:
-                bbox = [float(w * 0.25), float(h * 0.25), float(w * 0.75), float(h * 0.75)]
-
+        if top_label != "Good" and bbox is not None:
             detections.append(
-                DetectionItem(
-                    class_name=top_label,
-                    confidence=top_confidence,
-                    bbox=bbox,
-                )
+                DetectionItem(class_name=top_label, confidence=max(top_confidence, loc.confidence), bbox=bbox)
             )
 
         elapsed_ms = (time.perf_counter() - start_time) * 1000.0
-
         return DetectionOutput(
-            primary_prediction=Prediction(label=top_label, confidence=top_confidence),
+            primary_prediction=Prediction(
+                label=top_label,
+                confidence=max(top_confidence, loc.confidence),
+                bbox=bbox,
+            ),
             detections=detections,
             class_probabilities=class_probs,
             features=np.array(list(raw_scores.values()), dtype=np.float32),
@@ -185,6 +129,8 @@ class BackboneDetector:
         embedding_dim: int = 128,
         device: str = "cpu",
         mock_mode: bool = False,
+        pretrained: bool = True,
+        strict_checkpoint_check: bool = False,
     ):
         self.version = version
         self.name = name
@@ -196,9 +142,11 @@ class BackboneDetector:
         self.backbone = SharedBackbone(
             classes=self.classes,
             embedding_dim=embedding_dim,
+            pretrained=pretrained,
             device=device,
             checkpoint_path=checkpoint_path,
             mock_mode=mock_mode,
+            strict_checkpoint_check=strict_checkpoint_check,
         )
 
         self.thresholds: Dict[str, float] = {
@@ -251,13 +199,14 @@ class BackboneDetector:
 
         out: BackboneOutput = self.backbone.forward(image)
 
+        bbox = out.bbox_hint if out.top_class != "Good" else None
         detections: List[DetectionItem] = []
-        if out.bbox_hint and out.top_class != "Good" and out.top_confidence >= self.confidence_threshold:
+        if bbox:
             detections.append(
                 DetectionItem(
                     class_name=out.top_class,
                     confidence=out.top_confidence,
-                    bbox=out.bbox_hint,
+                    bbox=bbox,
                 )
             )
 
@@ -265,6 +214,7 @@ class BackboneDetector:
             primary_prediction=Prediction(
                 label=out.top_class,
                 confidence=out.top_confidence,
+                bbox=bbox,
             ),
             detections=detections,
             class_probabilities=out.defect_class_probs,

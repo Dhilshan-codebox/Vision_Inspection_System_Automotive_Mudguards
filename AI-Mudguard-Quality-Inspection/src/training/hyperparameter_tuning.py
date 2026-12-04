@@ -15,7 +15,7 @@ try:
 except ImportError:
     OPTUNA_AVAILABLE = False
 
-from src.training.trainer import MudguardTrainer, TrainingConfig
+from src.training.trainer import MudguardTrainer
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -60,17 +60,11 @@ def objective(trial, config: Dict[str, Any]) -> float:
     )
     
     logger.info(f"Trial {trial.number}: lr={lr}, wd={wd}, bs={batch_size}")
-    
-    train_config = TrainingConfig(
-        learning_rate=lr,
-        weight_decay=wd,
-        batch_size=batch_size,
-        epochs=3,
-    )
-    trainer = MudguardTrainer(train_config)
-    results = trainer.train()
-    
-    return float(results.get("macro_f1", 0.0))
+
+    trainer = MudguardTrainer()
+    results = trainer.train(epochs=3, batch_size=batch_size, learning_rate=lr)
+
+    return float(results.get("best_macro_f1", 0.0))
 
 
 def run_tuning():

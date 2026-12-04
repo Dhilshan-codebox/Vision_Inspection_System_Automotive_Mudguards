@@ -122,6 +122,31 @@ class DatasetAuditor:
                 )
             )
 
+        # Audit finding: Part ID cross-split leakage
+        part_to_splits: Dict[str, set] = defaultdict(set)
+        part_to_files: Dict[str, List[str]] = defaultdict(list)
+        for r in valid_records:
+            if r.part_id:
+                part_to_splits[r.part_id].add(r.split)
+                part_to_files[r.part_id].append(r.path)
+
+        part_leakage_count = 0
+        part_leaking_files: List[str] = []
+        for pid, splits_set in part_to_splits.items():
+            if len(splits_set) > 1:
+                part_leakage_count += 1
+                part_leaking_files.extend(part_to_files[pid])
+
+        if part_leakage_count > 0:
+            findings.append(
+                AuditFinding(
+                    category="part_leakage",
+                    severity="ERROR",
+                    message=f"Found {part_leakage_count} physical part_id(s) leaked across multiple splits.",
+                    affected_files=part_leaking_files,
+                )
+            )
+
         dimension_stats = {
             "min_width": min(widths) if widths else 0,
             "max_width": max(widths) if widths else 0,
@@ -129,7 +154,11 @@ class DatasetAuditor:
             "max_height": max(heights) if heights else 0,
         }
 
-        passed_quality_gate = len(corrupted_records) == 0 and split_leakage_count == 0
+        passed_quality_gate = (
+            len(corrupted_records) == 0
+            and split_leakage_count == 0
+            and part_leakage_count == 0
+        )
 
         report = DatasetAuditReport(
             dataset_root=str(self.dataset_root),
@@ -138,6 +167,7 @@ class DatasetAuditor:
             corrupted_images=len(corrupted_records),
             duplicate_images=duplicate_count,
             split_leakage_count=split_leakage_count,
+            part_leakage_count=part_leakage_count,
             class_counts=dict(class_counts),
             split_counts=dict(split_counts),
             dimension_stats=dimension_stats,

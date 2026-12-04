@@ -8,26 +8,46 @@ import re
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
-from src.data.contracts import ManifestRecord, SeverityLevel
+from src.data.contracts import ManifestRecord, SeverityLevel, normalize_label
+from src.data.manifest import ManifestBuilder
 
 SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tiff"}
 
 
 class DatasetDiscovery:
     """
-    Scans dataset directories for image files and parses metadata from paths and filenames.
-    Supports both split-based (train/val/test) and class-folder direct layouts.
+    Scans dataset directories or unified split manifests (annotations/{train,val,test}.json)
+    for image files and parses metadata from paths and filenames.
     """
 
-    def __init__(self, dataset_root: Union[str, Path]):
+    def __init__(self, dataset_root: Union[str, Path], annotations_dir: Optional[Union[str, Path]] = None):
         self.dataset_root = Path(dataset_root).resolve()
+        self.annotations_dir = Path(annotations_dir).resolve() if annotations_dir else None
 
     def discover(self) -> List[ManifestRecord]:
         """Alias for discover_all."""
         return self.discover_all()
 
+    def discover_from_manifests(self, annotations_dir: Optional[Union[str, Path]] = None) -> List[ManifestRecord]:
+        """Load records from unified split manifests (train.json, val.json, test.json)."""
+        ann_path = Path(annotations_dir) if annotations_dir else self.annotations_dir
+        if ann_path is None or not ann_path.exists():
+            return []
+        records: List[ManifestRecord] = []
+        for split in ("train", "val", "test"):
+            manifest_file = ann_path / f"{split}.json"
+            if manifest_file.exists():
+                manifest = ManifestBuilder.load_unified_manifest(manifest_file)
+                records.extend(ManifestBuilder.unified_to_records(manifest))
+        return records
+
     def discover_all(self) -> List[ManifestRecord]:
-        """Scans dataset root and returns list of ManifestRecords."""
+        """Scans unified manifests if configured, otherwise scans dataset root directories."""
+        if self.annotations_dir is not None and self.annotations_dir.exists():
+            manifest_records = self.discover_from_manifests(self.annotations_dir)
+            if manifest_records:
+                return manifest_records
+
         records: List[ManifestRecord] = []
         if not self.dataset_root.exists() or not self.dataset_root.is_dir():
             return records

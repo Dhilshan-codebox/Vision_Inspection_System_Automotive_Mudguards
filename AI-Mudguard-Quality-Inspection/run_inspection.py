@@ -21,16 +21,23 @@ from src.data.contracts import ImageRecord
 
 def create_synthetic_image(defect_type: str = "good") -> np.ndarray:
     """Create a synthetic test mudguard image for CLI demonstration."""
-    img = np.full((400, 400, 3), 160, dtype=np.uint8)
+    h, w = 640, 640
+    img = np.full((h, w, 3), 120, dtype=np.uint8)
+    # Subtle nominal surface stamping texture
+    img[::8, ::8, :] = 130
+
+
     if defect_type == "scratch":
         # Draw dark sharp scratch line
-        img[180:190, 80:320, :] = [20, 20, 20]
+        img[300:306, 150:500, :] = [20, 20, 20]
+        img[320:324, 180:420, :] = [25, 25, 25]
     elif defect_type == "dent":
         # Draw smooth shadow gradient
-        y, x = np.ogrid[:400, :400]
-        mask = (x - 200)**2 + (y - 200)**2 <= 60**2
-        img[mask] = (img[mask] * 0.5).astype(np.uint8)
+        y, x = np.ogrid[:640, :640]
+        mask = (x - 320)**2 + (y - 320)**2 <= 90**2
+        img[mask] = (img[mask] * 0.45).astype(np.uint8)
     return img
+
 
 
 def main():

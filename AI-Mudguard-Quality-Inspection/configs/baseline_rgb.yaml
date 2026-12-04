@@ -4,19 +4,21 @@ model_name: "mudguard_multi_perspective_inspector"
 architecture: "efficientnet_b0_multihead"
 
 dataset:
+  data_root: "data/raw"
+  annotations_dir: "annotations"
   input_resolution: [640, 640]
   classes:
-    - Scratch
-    - Dent
-    - Paint Defect
-    - Paint Misalignment
-  background_class: "Good"
+    - dent
+    - paint_defect
+    - paint_misalignment
+    - scratch
+  background_class: "good"
   all_classes:
-    - Scratch
-    - Dent
-    - Paint Defect
-    - Paint Misalignment
-    - Good
+    - dent
+    - good
+    - paint_defect
+    - paint_misalignment
+    - scratch
 
 backbone:
   model_name: "efficientnet_b0"

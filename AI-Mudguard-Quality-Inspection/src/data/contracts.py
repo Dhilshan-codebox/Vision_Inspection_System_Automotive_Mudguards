@@ -8,6 +8,32 @@ from typing import Optional, List, Dict, Any
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 
+CANONICAL_CLASSES: List[str] = [
+    "dent",
+    "good",
+    "paint_defect",
+    "paint_misalignment",
+    "scratch",
+]
+
+DEFECT_CLASSES: List[str] = [
+    "dent",
+    "paint_defect",
+    "paint_misalignment",
+    "scratch",
+]
+
+CAMERA_VIEWS: List[str] = ["side", "front", "top"]
+
+
+def normalize_label(label: str) -> str:
+    """Normalize class labels to canonical snake_case."""
+    cleaned = label.strip().lower().replace("-", "_").replace(" ", "_")
+    while "__" in cleaned:
+        cleaned = cleaned.replace("__", "_")
+    return cleaned
+
+
 class Decision(str, Enum):
     PASS = "PASS"
     FAIL = "FAIL"
@@ -83,6 +109,11 @@ class ModelMetadata(BaseModel):
     name: str
     thresholds: Dict[str, float] = Field(default_factory=dict)
     trained_at: Optional[str] = None
+    source_repository: Optional[str] = None
+    role: Optional[str] = None
+    supported_classes: List[str] = Field(default_factory=list)
+    limitations: List[str] = Field(default_factory=list)
+    is_calibrated: bool = False
 
 
 class ImageQualityAssessment(BaseModel):
@@ -153,8 +184,63 @@ class DatasetAuditReport(BaseModel):
     corrupted_images: int = 0
     duplicate_images: int = 0
     split_leakage_count: int = 0
+    part_leakage_count: int = 0
     class_counts: Dict[str, int] = Field(default_factory=dict)
     split_counts: Dict[str, int] = Field(default_factory=dict)
     dimension_stats: Dict[str, Any] = Field(default_factory=dict)
     findings: List[AuditFinding] = Field(default_factory=list)
     passed_quality_gate: bool = True
+
+
+class BBoxAnnotation(BaseModel):
+    """Unified bounding-box defect annotation."""
+    category: str
+    bbox: List[float] = Field(..., min_length=4, max_length=4)  # [x, y, w, h]
+    area: float = Field(ge=0.0)
+    iscrowd: int = 0
+
+    @field_validator("category")
+    @classmethod
+    def validate_category(cls, v: str) -> str:
+        norm = normalize_label(v)
+        if norm not in DEFECT_CLASSES:
+            raise ValueError(f"Annotation category '{v}' must be one of {DEFECT_CLASSES}")
+        return norm
+
+
+class UnifiedSample(BaseModel):
+    """Single source-of-truth image sample uniting classification and detection."""
+    image_id: int
+    file_name: str
+    part_id: str
+    view: str
+    label: str
+    width: int = Field(gt=0)
+    height: int = Field(gt=0)
+    annotations: List[BBoxAnnotation] = Field(default_factory=list)
+
+    @field_validator("label")
+    @classmethod
+    def validate_label(cls, v: str) -> str:
+        norm = normalize_label(v)
+        if norm not in CANONICAL_CLASSES:
+            raise ValueError(f"Sample label '{v}' must be one of {CANONICAL_CLASSES}")
+        return norm
+
+    @field_validator("view")
+    @classmethod
+    def validate_view(cls, v: str) -> str:
+        v_norm = v.strip().lower().removeprefix("cam_").removeprefix("view_")
+        if v_norm not in CAMERA_VIEWS:
+            raise ValueError(f"Camera view '{v}' must be one of {CAMERA_VIEWS}")
+        return v_norm
+
+
+class UnifiedSplitManifest(BaseModel):
+    """Schema-validated split manifest (annotations/train.json, val.json, test.json)."""
+    version: str = "2.0.0"
+    split: str
+    dataset_source: Optional[str] = None
+    classes: List[str] = Field(default_factory=lambda: list(CANONICAL_CLASSES))
+    samples: List[UnifiedSample] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))

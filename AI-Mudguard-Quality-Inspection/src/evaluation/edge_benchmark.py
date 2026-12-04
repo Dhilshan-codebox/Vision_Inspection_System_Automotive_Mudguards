@@ -102,11 +102,18 @@ class EdgeBenchmark:
         # Compute percentiles via EvaluationEngine
         percentiles = EvaluationEngine.compute_latency_percentiles(latencies)
 
-        # ONNX Export
+        # ONNX Export via ONNXExporter
         onnx_success = False
         if export_onnx and self.backbone is not None:
             try:
-                onnx_success = self.backbone.export_onnx(onnx_output_path)
+                from src.export.onnx_exporter import ONNXExporter
+
+                net = getattr(self.backbone, "net", None)
+                if net is not None:
+                    export_res = ONNXExporter().export(net, onnx_output_path, dynamic_batch=True)
+                    onnx_success = export_res.exported
+                else:
+                    onnx_success = self.backbone.export_onnx(onnx_output_path)
                 if onnx_success:
                     logger.info(f"Successfully exported ONNX model to {onnx_output_path}")
             except Exception as e:

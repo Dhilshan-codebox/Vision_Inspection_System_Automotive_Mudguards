@@ -114,7 +114,7 @@ class SeverityEstimator:
         elif pred_label == "dent":
             depth_factor = min(depth_mm / 4.0, 1.0) if depth_mm is not None else 0.5
             raw_sev = float(0.30 * pred_conf + 0.50 * depth_factor + 0.20 * (app_score or 0.0))
-        elif pred_label == "paint misalignment":
+        elif pred_label == "paint_misalignment":
             raw_sev = float(0.50 * pred_conf + 0.50 * (app_score or 0.0))
         else:
             raw_sev = float(0.50 * pred_conf + 0.30 * (app_score or 0.0) + 0.20 * (tex_score or 0.0))

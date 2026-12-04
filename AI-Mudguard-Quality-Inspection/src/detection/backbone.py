@@ -1,12 +1,14 @@
 import os
 import time
+import math
 from typing import Optional, Dict, Any, List, Tuple
 from dataclasses import dataclass, field
 import numpy as np
 
-from src.data.contracts import ModelMetadata
+from src.data.contracts import ModelMetadata, CANONICAL_CLASSES, normalize_label
 from src.preprocessing.quality_gate import to_grayscale
 from src.preprocessing.transforms import to_hwc_uint8, letterbox_pad, normalize_image
+from src.detection.defect_localizer import localize_surface_defects
 
 # Optional PyTorch & timm support
 try:
@@ -28,7 +30,7 @@ except ImportError:
     HAS_TIMM = False
 
 
-DEFAULT_DEFECT_CLASSES = ["Scratch", "Dent", "Paint Defect", "Paint Misalignment", "Good"]
+DEFAULT_DEFECT_CLASSES = list(CANONICAL_CLASSES)
 SEVERITY_LEVELS = ["none", "low", "medium", "high", "critical"]
 
 
@@ -172,6 +174,7 @@ class SharedBackbone:
         device: str = "cpu",
         checkpoint_path: Optional[str] = None,
         mock_mode: bool = False,
+        strict_checkpoint_check: bool = False,
     ):
         self.model_name = model_name
         self.pretrained = pretrained
@@ -182,77 +185,81 @@ class SharedBackbone:
         self.device = device
         self.checkpoint_path = checkpoint_path
         self.mock_mode = mock_mode
+        self.strict_checkpoint_check = strict_checkpoint_check
+        self.temperature = 1.0
+        self.is_calibrated = False
 
         # Cache deterministic projection matrix for high-performance NumPy fallback
         rng = np.random.RandomState(42)
         self._numpy_proj_matrix = rng.randn(10, self.embedding_dim).astype(np.float32)
 
         self.torch_model = None
-        if HAS_TORCH and not self.mock_mode and checkpoint_path and os.path.exists(checkpoint_path):
+        self.initialization_error: Optional[str] = None
+        if strict_checkpoint_check and (not checkpoint_path or not os.path.isfile(checkpoint_path)):
+            raise FileNotFoundError(f"Required model checkpoint is missing: {checkpoint_path}")
+        if HAS_TORCH and not self.mock_mode:
             try:
                 self.torch_model = PyTorchMultiHeadNet(
                     model_name=model_name,
-                    pretrained=pretrained,
+                    pretrained=pretrained and not bool(checkpoint_path),
                     embedding_dim=embedding_dim,
                     num_classes=self.num_classes,
                     num_severity=self.num_severity,
                 )
                 self.torch_model.to(self.device)
                 self.torch_model.eval()
-
-                state = torch.load(checkpoint_path, map_location=self.device)
-                self.torch_model.load_state_dict(state.get("model_state_dict", state))
-            except Exception:
+                if checkpoint_path and os.path.isfile(checkpoint_path):
+                    state = torch.load(checkpoint_path, map_location=self.device)
+                    if strict_checkpoint_check:
+                        if not isinstance(state, dict):
+                            raise ValueError("Checkpoint metadata is missing.")
+                        if state.get("dataset_source") != "factory_real" or state.get("promoted") is not True:
+                            raise ValueError("Checkpoint is not promoted from a verified factory_real dataset.")
+                        scores = state.get("per_class_f1") or {}
+                        if any(not math.isfinite(float(scores.get(name, 0.0))) or not 0.75 <= float(scores.get(name, 0.0)) <= 1.0 for name in self.classes):
+                            raise ValueError("Checkpoint per-class validation F1 does not meet the 0.75 promotion gate.")
+                        checkpoint_ece = float(state.get("ece", 1.0))
+                        if not math.isfinite(checkpoint_ece) or not 0.0 <= checkpoint_ece <= 0.10:
+                            raise ValueError("Checkpoint ECE does not meet the 0.10 promotion gate.")
+                        if state.get("classes") != self.classes:
+                            raise ValueError("Checkpoint class order does not match the configured five-class taxonomy.")
+                        if (state.get("calibration") or {}).get("method") != "temperature_scaling":
+                            raise ValueError("Checkpoint has no verified temperature-scaling calibration metadata.")
+                        temperature = float(state.get("temperature", 0.0))
+                        if not math.isfinite(temperature) or not 0.05 <= temperature <= 20.0:
+                            raise ValueError("Checkpoint calibration temperature must be finite and within [0.05, 20].")
+                    self.temperature = max(0.05, float(state.get("temperature", 1.0))) if isinstance(state, dict) else 1.0
+                    calibration = (state.get("calibration") or {}) if isinstance(state, dict) else {}
+                    self.is_calibrated = calibration.get("method") == "temperature_scaling"
+                    self.torch_model.load_state_dict(state.get("model_state_dict", state))
+            except Exception as exc:
                 self.torch_model = None
+                self.initialization_error = str(exc)
+                if strict_checkpoint_check:
+                    raise
+        elif strict_checkpoint_check and not HAS_TORCH:
+            raise RuntimeError("PyTorch is required to load the configured mudguard checkpoint.")
 
     def _numpy_feature_pass(self, image: np.ndarray) -> BackboneOutput:
         """
-        Deterministic, high-fidelity NumPy multi-head feature engine.
-        Used when PyTorch is not available, or in mock/fallback mode.
+        Deterministic NumPy multi-head engine using peak-residual localization.
         """
         img_hwc = to_hwc_uint8(image)
-        h, w = img_hwc.shape[:2]
         img_gray = to_grayscale(img_hwc)
+        loc = localize_surface_defects(image)
+        raw_scores = loc.scores
+        total = sum(raw_scores.values()) or 1.0
+        class_probs = {k: float(v / total) for k, v in raw_scores.items()}
+        top_class = loc.class_name
+        top_conf = float(max(class_probs[top_class], loc.confidence))
 
-        # 1. Gradients
-        grad_x = np.abs(img_gray[:, 1:] - img_gray[:, :-1])
-        grad_y = np.abs(img_gray[1:, :] - img_gray[:-1, :])
-        mean_grad = float(np.mean(grad_x) + np.mean(grad_y))
+        scratch_score = raw_scores["scratch"]
+        dent_score = raw_scores["dent"]
+        paint_defect_score = raw_scores["paint_defect"]
+        misalignment_score = raw_scores["paint_misalignment"]
+        good_score = raw_scores["good"]
 
-        # 2. Defect metrics
-        scratch_score = float(np.clip(mean_grad / 55.0, 0.01, 0.98))
-
-        center_patch = img_gray[h // 4 : 3 * h // 4, w // 4 : 3 * w // 4]
-        dent_score = float(np.clip(np.std(center_patch) / 75.0, 0.01, 0.98))
-
-        spots_count = np.count_nonzero(np.abs(img_gray - np.mean(img_gray)) > 45.0)
-        paint_defect_score = float(np.clip(spots_count / max(img_gray.size * 0.02, 1), 0.01, 0.98))
-
-        edge_pixels = np.concatenate([img_gray[0, :], img_gray[-1, :], img_gray[:, 0], img_gray[:, -1]])
-        misalignment_score = float(np.clip(np.std(edge_pixels) / 65.0, 0.01, 0.98))
-
-        max_defect = max(scratch_score, dent_score, paint_defect_score, misalignment_score)
-        # On flat surface with near zero defect scores, Good should be 0.98
-        good_score = float(np.clip(1.0 - max_defect if max_defect > 0.10 else 0.98, 0.01, 0.98))
-
-        raw_scores = {
-            "Scratch": scratch_score,
-            "Dent": dent_score,
-            "Paint Defect": paint_defect_score,
-            "Paint Misalignment": misalignment_score,
-            "Good": good_score,
-        }
-
-        # Softmax over classes with higher temperature scale
-        exp_s = {k: np.exp(v * 4.0) for k, v in raw_scores.items()}
-        total_exp = sum(exp_s.values())
-        class_probs = {k: float(v / total_exp) for k, v in exp_s.items()}
-
-        top_class = max(class_probs, key=class_probs.get)
-        top_conf = class_probs[top_class]
-
-        # Severity Estimation
-        if top_class == "Good":
+        if top_class == "good":
             sev_idx = 0
             sev_score = 0.0
         else:
@@ -267,19 +274,17 @@ class SharedBackbone:
                 sev_idx = 4
         sev_level = SEVERITY_LEVELS[sev_idx]
 
-        # Quality Scores
-        blur_val = float(np.var(grad_x))
-        is_acc = 1.0 if blur_val > 10.0 else 0.0
+        grad_x = np.abs(img_gray[:, 1:] - img_gray[:, :-1])
+        blur_val = float(np.var(grad_x)) if grad_x.size else 0.0
         quality_scores = {
-            "is_acceptable_prob": is_acc,
+            "is_acceptable_prob": 1.0 if blur_val > 10.0 else 0.0,
             "blur_score": blur_val,
             "exposure_score": float(np.mean(img_gray) / 255.0),
         }
 
-        # 128-dim L2 normalized embedding via deterministic projection
         feat_vector = np.array([
             scratch_score, dent_score, paint_defect_score, misalignment_score, good_score,
-            mean_grad, float(np.std(center_patch)), float(np.mean(img_gray)),
+            loc.peak_residual, float(np.std(img_gray)), float(np.mean(img_gray)),
             float(np.std(img_gray)), blur_val
         ], dtype=np.float32)
 
@@ -287,22 +292,7 @@ class SharedBackbone:
         norm = np.linalg.norm(raw_emb) + 1e-8
         embedding = (raw_emb / norm).astype(np.float32)
 
-        # Localization hint
-        bbox_hint = None
-        if top_class != "Good" and top_conf >= 0.40:
-            high_mask = grad_x > np.percentile(grad_x, 88)
-            if np.count_nonzero(high_mask) > 0:
-                y_idx, x_idx = np.nonzero(high_mask)
-                bbox_hint = [
-                    float(np.min(x_idx)),
-                    float(np.min(y_idx)),
-                    float(np.max(x_idx) + 1),
-                    float(np.max(y_idx) + 1),
-                ]
-            else:
-                bbox_hint = [float(w * 0.2), float(h * 0.2), float(w * 0.8), float(h * 0.8)]
-
-        # Geometry residual (mm depth estimate from shadow pattern)
+        bbox_hint = loc.bbox if top_class != "Good" and loc.bbox and loc.bbox[2] > loc.bbox[0] else None
         geometry_residual = float(dent_score * 2.8) if dent_score > 0.3 else 0.0
 
         return BackboneOutput(
@@ -335,7 +325,7 @@ class SharedBackbone:
                     out = self.torch_model(tensor_input)
 
                 # 1. Defect classes
-                class_probs_arr = F.softmax(out["class_logits"], dim=-1).cpu().numpy()[0]
+                class_probs_arr = F.softmax(out["class_logits"] / self.temperature, dim=-1).cpu().numpy()[0]
                 class_probs = {self.classes[i]: float(class_probs_arr[i]) for i in range(min(len(self.classes), len(class_probs_arr)))}
                 top_class = max(class_probs, key=class_probs.get)
                 top_conf = class_probs[top_class]

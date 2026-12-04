@@ -1,0 +1,45 @@
+# Mudguard Quality Intelligence - Modular Feature-Flagged Pipeline Configuration
+version: "2.1.0"
+model_name: "mudguard_baseline_rgb"
+
+# Explicit boolean feature flags gating experimental stages against the Stage-1 RGB baseline
+features:
+  enable_quality_gate: true
+  enable_object_presence_gate: true
+  enable_appearance_perspective: false
+  enable_texture_perspective: false
+  enable_geometry_expert: false
+  enable_novelty_detection: false
+  enable_contradiction_engine: false
+  enable_cross_view_fusion: true
+  enable_active_learning: false
+
+dataset:
+  data_root: "data/raw"
+  annotations_dir: "annotations"
+  input_resolution: [640, 640]
+  all_classes:
+    - dent
+    - good
+    - paint_defect
+    - paint_misalignment
+    - scratch
+
+backbone:
+  model_name: "efficientnet_b0"
+  pretrained: true
+  embedding_dim: 128
+  num_classes: 5
+  severity_levels: 5
+  device: "cpu"
+  checkpoint_path: "models/checkpoints/mudguard_efficientnet_best.pt"
+  strict_checkpoint_check: true
+
+late_fusion:
+  version: "2.1.0"
+  thresholds:
+    fail_defect_score: 0.60
+    review_borderline_low: 0.35
+    review_borderline_high: 0.60
+    max_acceptable_uncertainty: 0.40
+

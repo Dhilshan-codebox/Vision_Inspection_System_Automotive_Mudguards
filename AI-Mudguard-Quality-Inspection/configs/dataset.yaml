@@ -1,9 +1,25 @@
-# Dataset configuration placeholder
-train_split: 0.8
-val_split: 0.2
+# Dataset configuration (Unified Manifest Single Source of Truth)
+data_root: "data/raw"
+annotations_dir: "annotations"
+splits:
+  train: 0.70
+  val: 0.15
+  test: 0.15
+group_by: "part_id"
+views:
+  - "side"
+  - "front"
+  - "top"
 classes:
-  - Scratch
-  - Dent
-  - Paint Defect
-  - Paint Misalignment
-task_type: TO_BE_DETERMINED_AFTER_DATASET_AUDIT
+  - "dent"
+  - "good"
+  - "paint_defect"
+  - "paint_misalignment"
+  - "scratch"
+defect_classes:
+  - "dent"
+  - "paint_defect"
+  - "paint_misalignment"
+  - "scratch"
+background_class: "good"
+task_type: "multi_view_classification_and_localization"

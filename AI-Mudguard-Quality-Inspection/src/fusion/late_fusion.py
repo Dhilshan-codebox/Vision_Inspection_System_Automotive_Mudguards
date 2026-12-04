@@ -13,6 +13,9 @@ from src.data.contracts import (
     ModelMetadata,
     ImageQualityAssessment,
     QualityAction,
+    SeverityLevel,
+    DEFECT_CLASSES,
+    normalize_label,
 )
 from src.detection.detector_protocol import DetectionOutput
 from src.fusion.evidence_graph import EvidenceGraph, EvidenceNode, ReasoningStep
@@ -82,7 +85,7 @@ class LateFusionEngine:
         """
         ins_id = inspection_id or f"ins_{uuid.uuid4().hex[:12]}"
         prediction = detection_output.primary_prediction
-        pred_label = prediction.label.lower()
+        pred_label = normalize_label(prediction.label)
         pred_conf = prediction.confidence
         sev_level = detection_output.severity_level or "none"
         sev_score = detection_output.severity_score or (0.0 if pred_label == "good" else float(pred_conf))
@@ -190,11 +193,18 @@ class LateFusionEngine:
                                       cross_view_agreement, False, False)
 
         # -------------------------------------------------------------
-        # Rule 7: Known Defect Failure Policy (High RGB confidence or Perspective defect signal)
+        # Rule 7: Known Defect Failure Policy (requires class + confidence)
+        # Weak appearance-only scores must not FAIL empty or noisy frames.
         # -------------------------------------------------------------
-        is_known_defect = pred_label in {"scratch", "dent", "paint defect", "paint misalignment"}
-        if (is_known_defect and pred_conf >= self.fail_defect_threshold) or (app_ev and app_ev.score is not None and app_ev.score >= 0.15):
-            reasoning_chain.append(f"Defect detected: prediction={prediction.label} ({pred_conf:.2f}), appearance_score={app_ev.score if app_ev else 0.0:.2f}")
+        is_known_defect = pred_label in set(DEFECT_CLASSES)
+        app_score = app_ev.score if app_ev and app_ev.score is not None else 0.0
+        if is_known_defect and (
+            pred_conf >= self.fail_defect_threshold
+            or (app_score >= 0.35 and pred_conf >= 0.40)
+        ):
+            reasoning_chain.append(
+                f"Defect detected: prediction={prediction.label} ({pred_conf:.2f}), appearance_score={app_score:.2f}"
+            )
             fired_rule = "RULE_7_KNOWN_DEFECT_FAIL"
             return self._build_result(ins_id, Decision.FAIL, image_record, prediction, evidences, model_metadata,
                                       fired_rule, fused_defect_score, reasoning_chain, nodes, sev_level, sev_score,
@@ -218,8 +228,10 @@ class LateFusionEngine:
             default=0.0
         )
 
-        if (pred_label in {"good", "normal", "pass"} and pred_conf >= self.review_borderline_high) or (max_persp_score < 0.15 and pred_conf < self.fail_defect_threshold):
-            reasoning_chain.append(f"Good part verified: confidence={pred_conf:.2f}, max_perspective_score={max_persp_score:.2f} < 0.50")
+        if pred_label in {"good", "normal", "pass"} and pred_conf >= self.review_borderline_high and max_persp_score < 0.50:
+            reasoning_chain.append(
+                f"Good part verified: confidence={pred_conf:.2f}, max_perspective_score={max_persp_score:.2f}"
+            )
             fired_rule = "RULE_9_HIGH_CONFIDENCE_PASS / Rule6_Pass"
             return self._build_result(ins_id, Decision.PASS, image_record, prediction, evidences, model_metadata,
                                       fired_rule, fused_defect_score, reasoning_chain, nodes, sev_level, sev_score,
@@ -280,6 +292,11 @@ class LateFusionEngine:
         )
 
         # Store graph in metadata if possible
+        try:
+            sev_enum = SeverityLevel(severity_level)
+        except ValueError:
+            sev_enum = SeverityLevel.NONE
+
         result = InspectionResult(
             inspection_id=inspection_id,
             decision=decision,
@@ -288,6 +305,7 @@ class LateFusionEngine:
             prediction=prediction,
             evidence=evidences,
             model_metadata=meta,
+            severity=sev_enum,
         )
         # Attach graph as an attribute for downstream pipeline access
         result.__dict__["evidence_graph"] = graph

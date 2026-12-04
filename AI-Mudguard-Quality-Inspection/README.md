@@ -13,10 +13,10 @@ Develop a real‑time, production‑grade computer‑vision system that automati
 - Paint Misalignment
 
 ## Current Dataset Status
-- **Training images**: 54
-- **Validation images**: 10
-- **Total images**: 64
-- No annotations are currently provided. The dataset will be audited to determine the appropriate task type (classification, detection, segmentation, or anomaly detection).
+- **Total images**: 450 synthetic seed images across 150 parts and three views per part.
+- **Splits**: 315 train, 60 validation, and 75 test images, grouped by part.
+- These are generated polygon mudguards and scripted defect patterns, not verified factory images. Their metrics are development-only.
+- Dataset provenance is recorded in `annotations/dataset_info.json`.
 
 ## Planned System Capabilities
 - Defect detection & classification
@@ -85,14 +85,41 @@ flowchart TD
 9. **Edge Deployment** – Optimize for ONNX/TensorRT and integrate with PLC.
 
 ## Current Status
-- Project skeleton created.
-- Dataset files placed under `data/` (no annotations yet).
-- Configuration placeholders defined.
+- React inspection console and FastAPI service are implemented.
+- The browser supports manual three-view capture and experimental continuous line triggering with a camera-delta baseline.
+- No production-ready mudguard checkpoint exists. The API stays unready until a promoted checkpoint trained on verified factory data is supplied.
+- The CardDD model is an optional auxiliary localizer; native mudguard inference owns the five-class decision.
 
 ## Important Limitations
-- **Model architecture is TBD** – Will be decided after dataset audit.
-- **No annotations** – Cannot train detection/segmentation models yet.
-- **No data preprocessing pipelines** – To be implemented.
-- **No API or UI** – Planned for later phases.
+- **The checked-in images are synthetic** and cannot establish production accuracy or confidence calibration.
+- **No verified real-factory checkpoint is available.** Live API inference therefore returns `503 MODEL_UNAVAILABLE`.
+- **Continuous trigger detection uses a visual baseline and configurable threshold.** It needs station-specific validation and is not a PLC or safety-rated interlock.
+- **The CardDD localizer is not validated on mudguards** and does not cover `paint_misalignment`.
 
-> **Note**: *Model architecture will be finalized only after dataset inspection and annotation‑format verification.*
+> **Note**: *Treat the console as a development prototype until representative factory validation and deployment checks pass.*
+
+## API service and Docker
+
+The production container runs the FastAPI service. It requires a promoted native five-class mudguard checkpoint at `models/checkpoints/mudguard_efficientnet_best.pt`; the API reports `503 MODEL_UNAVAILABLE` when the checkpoint is missing and `503 UNPROMOTED_OR_SYNTHETIC_MODEL` when its provenance or promotion metrics are invalid. It does not substitute mock inspection results. Configure browser origins with the comma-separated `CORS_ALLOWED_ORIGINS` environment variable. Explicit API simulation is available only with `ENABLE_MOCK_MODE=true`.
+
+Build and run from the repository root after creating the checkpoint:
+
+```powershell
+docker build -t mudguard-inspection-api .
+docker run --rm -p 8000:8000 -e CORS_ALLOWED_ORIGINS=http://localhost:5173 mudguard-inspection-api
+```
+
+The image installs the `prod` dependency set and starts `uvicorn src.api.server:app`. Its health check calls `/health` and stays unhealthy until the model is ready.
+
+For local development, install dependencies with `python -m pip install -e ".[api,vision]"` and run `python -m uvicorn src.api.server:app --host 127.0.0.1 --port 8000`.
+
+## Real factory data ingestion and promotion
+
+Place captures under `data/real_raw` and provide `manifest.json` (an `images` array) or `manifest.csv`. Each row must include `path`, `part_id`, `view` (`side`, `front`, or `top`), `label` (the five canonical classes), and `metadata.is_synthetic: false`. The CLI verifies image integrity and minimum 640×480 resolution, prints class/view counts, requires 20 physical parts per class by default, and writes group-stratified manifests to `annotations/{train,val,test}.json`. All views from one part stay in one split.
+
+```powershell
+mudguard-ingest --input-dir data/real_raw --min-parts-per-class 20
+mudguard-train --config configs/pipeline.yaml --data-dir . --epochs 25 --batch-size 8
+```
+
+Training writes the production checkpoint only when each class reaches validation F1 ≥ 0.75, temperature scaling completes with ECE ≤ 0.10, and an untouched test split covering all classes is reported. Checkpoints embed `dataset_source=factory_real`, `promoted=true`, per-class F1, and ECE. `--allow-dev-checkpoint` writes only `mudguard_efficientnet_dev.pt`; the API refuses it. The provenance field is an auditable declaration from the supplied manifest, so the source dataset still needs genuine factory image and annotation governance.

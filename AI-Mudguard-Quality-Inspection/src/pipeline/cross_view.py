@@ -1,8 +1,16 @@
+from collections import defaultdict
 from typing import List, Dict, Any, Optional
 from dataclasses import dataclass, field
 import numpy as np
 
-from src.data.contracts import InspectionResult, Decision, Evidence, EvidenceStatus, Prediction
+from src.data.contracts import (
+    InspectionResult,
+    Decision,
+    Evidence,
+    EvidenceStatus,
+    Prediction,
+    normalize_label,
+)
 
 
 @dataclass
@@ -41,6 +49,20 @@ class CrossViewConsistencyChecker:
         """Alias for check_consistency."""
         return self.check_consistency(results)
 
+    @staticmethod
+    def group_by_part_id(results: List[InspectionResult]) -> Dict[str, List[InspectionResult]]:
+        """Group inspection results strictly by physical part_id."""
+        grouped: Dict[str, List[InspectionResult]] = defaultdict(list)
+        for r in results:
+            pid = r.image_record.part_id or "part_unassigned"
+            grouped[pid].append(r)
+        return dict(grouped)
+
+    def check_batch_consistency(self, results: List[InspectionResult]) -> Dict[str, CrossViewReport]:
+        """Group a mixed batch of frames by part_id and evaluate each part independently."""
+        grouped = self.group_by_part_id(results)
+        return {pid: self.check_consistency(part_results) for pid, part_results in grouped.items()}
+
     def check_consistency(self, results: List[InspectionResult]) -> CrossViewReport:
         """
         Analyze a collection of InspectionResult objects from multiple camera views of the same part.
@@ -50,7 +72,7 @@ class CrossViewConsistencyChecker:
                 part_id="unknown",
                 agreement_score=1.0,
                 view_count=0,
-                consensus_label="Good",
+                consensus_label="good",
                 is_consistent=True,
                 has_contradiction=False,
             )
@@ -58,14 +80,14 @@ class CrossViewConsistencyChecker:
         part_id = results[0].image_record.part_id or "part_unassigned"
         view_map: Dict[str, InspectionResult] = {}
         for r in results:
-            cam_id = r.image_record.camera_id or f"cam_{len(view_map)}"
+            cam_id = r.image_record.view_id or r.image_record.camera_id or f"cam_{len(view_map)}"
             view_map[cam_id] = r
 
         view_count = len(results)
         if view_count == 1:
             # Single view: no cross-view verification possible
             single_res = results[0]
-            label = single_res.prediction.label if single_res.prediction else "Good"
+            label = normalize_label(single_res.prediction.label) if single_res.prediction else "good"
             return CrossViewReport(
                 part_id=part_id,
                 agreement_score=1.0,
@@ -77,8 +99,8 @@ class CrossViewConsistencyChecker:
                 adjusted_results=results,
             )
 
-        # 1. Label and Decision Consensus
-        labels = [r.prediction.label for r in results if r.prediction is not None]
+        # 1. Label and Decision Consensus (normalized to snake_case)
+        labels = [normalize_label(r.prediction.label) for r in results if r.prediction is not None]
         decisions = [r.decision for r in results]
 
         unique_labels = set(labels)
@@ -87,8 +109,14 @@ class CrossViewConsistencyChecker:
         review_count = sum(1 for d in decisions if d == Decision.REVIEW)
 
         # 2. Defect Corroboration & Disagreement
-        defect_results = [r for r in results if r.prediction and r.prediction.label != "Good"]
-        clean_results = [r for r in results if r.prediction and r.prediction.label == "Good"]
+        defect_results = [
+            r for r in results
+            if r.prediction and normalize_label(r.prediction.label) != "good"
+        ]
+        clean_results = [
+            r for r in results
+            if r.prediction and normalize_label(r.prediction.label) == "good"
+        ]
 
         has_contradiction = False
         per_defect_support: List[Dict[str, Any]] = []
@@ -103,18 +131,18 @@ class CrossViewConsistencyChecker:
                 has_contradiction = True
 
         # Check for conflicting defect classes across views
-        defect_classes = {r.prediction.label for r in defect_results if r.prediction}
+        defect_classes = {normalize_label(r.prediction.label) for r in defect_results if r.prediction}
         if len(defect_classes) > 1:
             has_contradiction = True
 
         # Compute agreement score
         if len(unique_labels) == 1:
             agreement_score = 1.0
-            consensus_label = labels[0] if labels else "Good"
+            consensus_label = labels[0] if labels else "good"
             is_consistent = True
         elif len(unique_labels) == 0:
             agreement_score = 1.0
-            consensus_label = "Good"
+            consensus_label = "good"
             is_consistent = True
         else:
             # Fraction of views agreeing on the dominant label
@@ -132,8 +160,9 @@ class CrossViewConsistencyChecker:
                 adjusted_results.append(r)
                 continue
 
+            norm_label = normalize_label(r_pred.label)
             # If isolated single-view defect with other views seeing clean surface without contradiction
-            if r_pred.label != "Good" and len(defect_results) == 1 and view_count >= 2 and not has_contradiction:
+            if norm_label != "good" and len(defect_results) == 1 and view_count >= 2 and not has_contradiction:
                 # Down-weight single view confidence
                 new_conf = float(np.clip(r_pred.confidence * (1.0 - self.single_view_penalty), 0.0, 1.0))
                 new_decision = Decision.REVIEW if new_conf < 0.60 else r.decision
@@ -147,7 +176,7 @@ class CrossViewConsistencyChecker:
                 )
                 adjusted_results.append(adjusted_r)
                 per_defect_support.append({
-                    "defect_label": r_pred.label,
+                    "defect_label": norm_label,
                     "status": "isolated_single_view",
                     "penalty_applied": self.single_view_penalty,
                 })

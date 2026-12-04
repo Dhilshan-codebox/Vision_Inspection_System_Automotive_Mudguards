@@ -167,11 +167,23 @@ class NoveltyAnomalyDetector:
         top_k = min(5, len(patch_distances))
         top_distances = np.partition(patch_distances, -top_k)[-top_k:]
         raw_anomaly_score = float(np.mean(top_distances) / ref_scale)
+
+        # Deep embedding distance integration
+        emb = metadata.get("embedding") if metadata else None
+        nom_emb = getattr(self, "nominal_mean_embedding", None)
+        if emb is not None and nom_emb is not None and len(emb) > 0:
+            emb_norm = emb / (np.linalg.norm(emb) + 1e-8)
+            nom_norm = nom_emb / (np.linalg.norm(nom_emb) + 1e-8)
+            cos_sim = float(np.dot(emb_norm, nom_norm))
+            emb_dist = float(np.clip((1.0 - cos_sim) * 1.5, 0.0, 1.0))
+            raw_anomaly_score = 0.60 * raw_anomaly_score + 0.40 * emb_dist
+
         anomaly_score = float(np.clip(raw_anomaly_score, 0.0, 1.0))
 
         # 3. Check for Global Lighting Shift
         global_mean_diff = abs(img_mean - self.nominal_global_mean)
         is_lighting_shift = global_mean_diff > 45.0 and anomaly_score < 0.65
+
 
         # 4. Determine Novelty Type and Anomaly Region
         is_anomalous = anomaly_score >= self.anomaly_threshold or is_lighting_shift

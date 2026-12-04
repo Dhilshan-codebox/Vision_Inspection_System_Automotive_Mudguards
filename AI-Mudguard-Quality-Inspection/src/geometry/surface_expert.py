@@ -44,48 +44,77 @@ class DentGeometryExpert:
     def fit_nominal_surface(
         self,
         depth_mm: np.ndarray,
-        valid_mask: np.ndarray
+        valid_mask: np.ndarray,
+        poly_order: int = 3,
     ) -> np.ndarray:
         """
-        Fits a smooth nominal 2D quadratic reference surface Z(x, y) = c0 + c1*x + c2*y + c3*x^2 + c4*y^2
-        using least-squares regression over valid body points.
+        Fits a robust higher-order bivariate 3D reference surface using iterative reweighted
+        least-squares (IRLS) with Huber weighting, preventing dents and styling features
+        from biasing the nominal reference curvature.
         """
         h, w = depth_mm.shape
         y_coords, x_coords = np.nonzero(valid_mask)
         z_vals = depth_mm[valid_mask]
 
-        if len(z_vals) < 20:
+        if len(z_vals) < 30:
             # Fallback to median plane if sparse
             return np.full_like(depth_mm, np.median(depth_mm) if len(z_vals) > 0 else 500.0)
 
-        # Build polynomial design matrix A
+        # Build higher-order polynomial design matrix A
         x_norm = x_coords / float(w)
         y_norm = y_coords / float(h)
-        A = np.column_stack([
+        cols = [
             np.ones_like(x_norm),
             x_norm,
             y_norm,
+            x_norm * y_norm,
             x_norm ** 2,
             y_norm ** 2,
-        ])
+        ]
+        if poly_order >= 3:
+            cols.extend([
+                x_norm ** 3,
+                y_norm ** 3,
+                (x_norm ** 2) * y_norm,
+                x_norm * (y_norm ** 2),
+            ])
 
-        # Solve least squares c = (A^T A)^(-1) A^T z
+        A = np.column_stack(cols)
+
+        # Initial least squares solve c = (A^T A)^(-1) A^T z
         coeffs, _, _, _ = np.linalg.lstsq(A, z_vals, rcond=None)
+
+        # Iterative reweighted least squares (Huber delta = 1.5mm) to reject dent depressions
+        for _ in range(2):
+            res = np.abs(z_vals - np.dot(A, coeffs))
+            weights = np.where(res > 1.5, 1.5 / np.maximum(res, 1e-6), 1.0)
+            W = np.sqrt(weights)[:, None]
+            coeffs, _, _, _ = np.linalg.lstsq(A * W, z_vals * weights, rcond=None)
 
         # Evaluate fitted nominal surface over full grid
         all_y, all_x = np.mgrid[:h, :w]
         ax_norm = all_x / float(w)
         ay_norm = all_y / float(h)
-        all_A = np.stack([
+        grid_cols = [
             np.ones_like(ax_norm),
             ax_norm,
             ay_norm,
+            ax_norm * ay_norm,
             ax_norm ** 2,
             ay_norm ** 2,
-        ], axis=-1)
+        ]
+        if poly_order >= 3:
+            grid_cols.extend([
+                ax_norm ** 3,
+                ay_norm ** 3,
+                (ax_norm ** 2) * ay_norm,
+                ax_norm * (ay_norm ** 2),
+            ])
 
+        all_A = np.stack(grid_cols, axis=-1)
         nominal_surface = np.dot(all_A, coeffs)
         return nominal_surface.astype(np.float32)
+
 
     def analyze_surface(
         self,
